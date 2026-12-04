@@ -2,6 +2,8 @@
 import logging
 import math
 import os
+import random
+import time
 
 import pandas as pd
 import psycopg2
@@ -32,6 +34,37 @@ def extract(latitude, longitude):
     response = requests.get(API_URL, params=params, timeout=30)
     response.raise_for_status()
     return response.json()
+
+
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+def _is_transient(error):
+    """True for failures that may disappear on their own: network trouble or a busy server."""
+    if isinstance(error, (requests.ConnectionError, requests.Timeout)):
+        return True
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return error.response.status_code in RETRYABLE_STATUS_CODES
+    return False
+
+
+def with_retries(func, *args, attempts=4, base_delay=1.0, sleep=time.sleep, **kwargs):
+    """Call func(*args, **kwargs); on a transient failure wait and try again.
+
+    The wait doubles each time (1 s, 2 s, 4 s ...) plus a little random jitter, so many
+    clients that failed together do not all retry at the same instant. Errors that retrying
+    cannot fix (for example 404 Not Found) are raised immediately.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return func(*args, **kwargs)
+        except requests.RequestException as error:
+            if attempt == attempts or not _is_transient(error):
+                raise
+            delay = base_delay * 2 ** (attempt - 1) + random.uniform(0, 0.5)
+            log.warning("Attempt %d/%d failed (%s); retrying in %.1f s",
+                        attempt, attempts, type(error).__name__, delay)
+            sleep(delay)
 
 
 def transform(raw, city):
@@ -114,7 +147,7 @@ def main():
     try:
         with connection:  # commits if everything succeeds, rolls back on error
             for city, (lat, lon) in CITIES.items():
-                raw = extract(lat, lon)
+                raw = with_retries(extract, lat, lon)
                 df = transform(raw, city)
                 loaded = load(df, connection)
                 log.info("%s: extracted %d, loaded %d rows", city, len(raw["hourly"]["time"]), loaded)
